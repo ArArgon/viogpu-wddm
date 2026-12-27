@@ -12,7 +12,7 @@ class LinkedList
         T value;
 
         template <typename... Args>
-        Entry(Args&&... args) : base(nullptr, nullptr), value(args...) {}
+        Entry(Args&&... args) : base{nullptr, nullptr}, value(args...) {}
     };
 
     static_assert(offsetof(Entry, base) == 0);
@@ -155,7 +155,7 @@ class LinkedList
     size_t size()
     {
         size_t n = 0;
-        foreach([&n](auto) [[msvc::forceinline]] {
+        foreach([&n](auto) {
             n++;
         });
 
