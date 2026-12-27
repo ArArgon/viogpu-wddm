@@ -429,10 +429,10 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         // bit set by token-RING when the ring laps -- reading the new token as
         // already retired.  Clearing on issue makes the ring self-healing.
         KIRQL oldIrql;
-        KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
+        oldIrql = VioGpuAcquireLockAboveDirql(&m_PresentTokenLock);
         m_PresentTokenRetiredBits[(token % VIOGPU_PRESENT_TOKEN_RING) / 64] &=
             ~(1ULL << (token % 64));
-        KeReleaseSpinLock(&m_PresentTokenLock, oldIrql);
+        VioGpuReleaseLockAboveDirql(&m_PresentTokenLock, oldIrql);
         return token;
     }
 
@@ -559,9 +559,9 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
             return TRUE;
         }
         KIRQL oldIrql;
-        KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
+        oldIrql = VioGpuAcquireLockAboveDirql(&m_PresentTokenLock);
         BOOLEAN retired = PresentTokenRetiredLocked(token);
-        KeReleaseSpinLock(&m_PresentTokenLock, oldIrql);
+        VioGpuReleaseLockAboveDirql(&m_PresentTokenLock, oldIrql);
         return retired;
     }
 
@@ -572,7 +572,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
             return;
         }
         KIRQL oldIrql;
-        KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
+        oldIrql = VioGpuAcquireLockAboveDirql(&m_PresentTokenLock);
         if ((LONG64)token > m_PresentTokenDone)
         {
             m_PresentTokenRetiredBits[(token % VIOGPU_PRESENT_TOKEN_RING) / 64] |=
@@ -592,7 +592,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
                 m_PresentTokenDone = (LONG64)next;
             }
         }
-        KeReleaseSpinLock(&m_PresentTokenLock, oldIrql);
+        VioGpuReleaseLockAboveDirql(&m_PresentTokenLock, oldIrql);
     }
 
     // ---- packet-gated presents (VIOGPU_PRESENT_GATE_HINT) ----------------

@@ -1976,7 +1976,7 @@ void VioGpuAdapter::PresentWaitConsume(ULONGLONG token, void (*cb)(void *, void 
     if (w != NULL)
     {
         KIRQL oldIrql;
-        KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
+        oldIrql = VioGpuAcquireLockAboveDirql(&m_PresentTokenLock);
         if (PresentTokenRetiredLocked(token))
         {
             immediate = TRUE;
@@ -1989,7 +1989,7 @@ void VioGpuAdapter::PresentWaitConsume(ULONGLONG token, void (*cb)(void *, void 
             w->ParkTime = KeQueryInterruptTime();
             InsertTailList(&m_PresentWaitList, &w->Entry);
         }
-        KeReleaseSpinLock(&m_PresentTokenLock, oldIrql);
+        VioGpuReleaseLockAboveDirql(&m_PresentTokenLock, oldIrql);
     }
 
     if (immediate)
@@ -2017,7 +2017,7 @@ void VioGpuAdapter::PresentWaitSweep(void)
     InitializeListHead(&fired);
 
     KIRQL oldIrql;
-    KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
+    oldIrql = VioGpuAcquireLockAboveDirql(&m_PresentTokenLock);
     for (LIST_ENTRY *e = m_PresentWaitList.Flink; e != &m_PresentWaitList;)
     {
         PRESENT_WAIT_CONSUMER *w = CONTAINING_RECORD(e, PRESENT_WAIT_CONSUMER, Entry);
@@ -2028,7 +2028,7 @@ void VioGpuAdapter::PresentWaitSweep(void)
             InsertTailList(&fired, &w->Entry);
         }
     }
-    KeReleaseSpinLock(&m_PresentTokenLock, oldIrql);
+    VioGpuReleaseLockAboveDirql(&m_PresentTokenLock, oldIrql);
 
     while (!IsListEmpty(&fired))
     {
@@ -2119,7 +2119,7 @@ VOID VioGpuAdapter::GateExpiryDpcRoutine(_In_ struct _KDPC *Dpc,
     // TDR budget either.
     LIST_ENTRY expiredPresents;
     InitializeListHead(&expiredPresents);
-    KeAcquireSpinLock(&a->m_PresentTokenLock, &oldIrql);
+    oldIrql = VioGpuAcquireLockAboveDirql(&a->m_PresentTokenLock);
     for (LIST_ENTRY *e = a->m_PresentWaitList.Flink; e != &a->m_PresentWaitList;)
     {
         PRESENT_WAIT_CONSUMER *w = CONTAINING_RECORD(e, PRESENT_WAIT_CONSUMER, Entry);
@@ -2135,7 +2135,7 @@ VOID VioGpuAdapter::GateExpiryDpcRoutine(_In_ struct _KDPC *Dpc,
         RemoveEntryList(&w->Entry);
         InsertTailList(&expiredPresents, &w->Entry);
     }
-    KeReleaseSpinLock(&a->m_PresentTokenLock, oldIrql);
+    VioGpuReleaseLockAboveDirql(&a->m_PresentTokenLock, oldIrql);
 
     while (!IsListEmpty(&expiredPresents))
     {

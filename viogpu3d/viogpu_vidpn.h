@@ -3,6 +3,27 @@
 #include "helper.h"
 #include "viogpu.h"
 
+// For the locks that DxgkDdiSetVidPnSourceAddress takes at DIRQL (MMIO flips,
+// under the interrupt spin lock).  Held at DISPATCH_LEVEL anywhere else, the
+// holder can be interrupted by this device's ISR, which waits for the interrupt
+// lock while the flip waits for the holder.  So hold them above DIRQL always.
+__forceinline KIRQL VioGpuAcquireLockAboveDirql(PKSPIN_LOCK Lock)
+{
+    KIRQL old = KeGetCurrentIrql();
+    if (old < CLOCK_LEVEL - 1)
+    {
+        KeRaiseIrql(CLOCK_LEVEL - 1, &old);
+    }
+    KeAcquireSpinLockAtDpcLevel(Lock);
+    return old;
+}
+
+__forceinline void VioGpuReleaseLockAboveDirql(PKSPIN_LOCK Lock, KIRQL Old)
+{
+    KeReleaseSpinLockFromDpcLevel(Lock);
+    KeLowerIrql(Old);
+}
+
 class VioGpuAdapter;
 class VioGpuAllocation;
 class VioGpuObj;
@@ -174,28 +195,18 @@ class VioGpuVidPN
     // must not be called above it -- at DIRQL it hangs the CPU in
     // nt!KeAcquireSpinLockRaiseToDpc. Go through these helpers so the caller's
     // IRQL is honoured wherever the lock is taken.
+    //
+    // Honouring the caller's IRQL is not enough: a holder at DISPATCH_LEVEL can
+    // be interrupted by this device's ISR and deadlock with the flip, so the
+    // lock is always held above DIRQL.
     __forceinline KIRQL AcquireSourceLock()
     {
-        KIRQL irql = KeGetCurrentIrql();
-        if (irql >= DISPATCH_LEVEL)
-        {
-            KeAcquireSpinLockAtDpcLevel(&m_sourceLock);
-            return irql;
-        }
-        KeAcquireSpinLock(&m_sourceLock, &irql);
-        return irql;
+        return VioGpuAcquireLockAboveDirql(&m_sourceLock);
     }
 
     __forceinline void ReleaseSourceLock(KIRQL irql)
     {
-        if (irql >= DISPATCH_LEVEL)
-        {
-            KeReleaseSpinLockFromDpcLevel(&m_sourceLock);
-        }
-        else
-        {
-            KeReleaseSpinLock(&m_sourceLock, irql);
-        }
+        VioGpuReleaseLockAboveDirql(&m_sourceLock, irql);
     }
 
     VioGpuAdapter *m_pAdapter;
