@@ -526,6 +526,17 @@ struct _VIOGPU_BLIT_PRESENT
                                           // (VIOGPU_PRESENT_GATE_HINT); never reaches
                                           // virtio and never authored by the UMD
 
+#define VIOGPU_CMD_CPU_BLT            0xB // Copy the present's source to its destination with the
+                                          // CPU (VIOGPU_CPU_BLT_CMD, then its rectangles): the
+                                          // blt present of a host without VirGL.  Built BY the KMD
+                                          // only; never reaches virtio
+typedef struct _VIOGPU_CPU_BLT_CMD
+{
+    LONG dx; // source position less destination position
+    LONG dy;
+    UINT count;
+} VIOGPU_CPU_BLT_CMD;
+
 // Per-submission DMA private data.  The KMD's build-phase DDIs and the D3D12
 // DDI's SubmitCommandCb (virtual contexts) both carry the command `body` by
 // value here: GPU VAs are not CPU-mappable.  `magic` identifies the layout,

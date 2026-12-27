@@ -100,6 +100,11 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     // connected <-> disconnected transitions.
     BOOLEAN m_scanoutConnected[MAX_CHILDREN] = {FALSE};
 
+    // Whether the host has VirGL, whose commands the classic 3D resources and the blt presents need.
+    BOOLEAN HasVirgl() const {
+        return (m_supportedCapsetIDs & ((1llu << VIRTIO_GPU_CAPSET_VIRGL) | (1llu << VIRTIO_GPU_CAPSET_VIRGL2))) != 0;
+    }
+
     ULONGLONG GetShmemPA() {
         if (!m_VioDev.shmem.available) {
             return 0;

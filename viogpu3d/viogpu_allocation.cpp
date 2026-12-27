@@ -86,7 +86,14 @@ VioGpuAllocation::VioGpuAllocation(VioGpuAdapter *adapter, VIOGPU_RESOURCE_3D_OP
     m_IsBlob = FALSE;
 
     // m_adapter->ctrlQueue.CreateResource(m_Id, m_options.format, m_options.width, m_options.height);
-    m_adapter->ctrlQueue.CreateResource3D(m_Id, options);
+    if (m_adapter->HasVirgl())
+    {
+        m_adapter->ctrlQueue.CreateResource3D(m_Id, options);
+    }
+    else
+    {
+        m_adapter->ctrlQueue.CreateResource(m_Id, options->format, options->width, options->height);
+    }
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s res_id=%d 3D\n", __FUNCTION__, m_Id));
 }
@@ -420,6 +427,12 @@ VioGpuAllocation::~VioGpuAllocation(void)
         m = next;
     }
     m_KmdShmem.Maps = NULL;
+    if (m_KmdShmem.KernelVa != NULL)
+    {
+        MmUnmapLockedPages(m_KmdShmem.KernelVa, m_KmdShmem.KernelMdl);
+        IoFreeMdl(m_KmdShmem.KernelMdl);
+        m_KmdShmem.KernelVa = NULL;
+    }
 
     if (m_deferReleaseItem)
     {
@@ -697,6 +710,11 @@ void VioGpuAllocation::HandlePageTableUpdate(const DXGK_BUILDPAGINGBUFFER_UPDATE
     }
 }
 
+BOOLEAN VioGpuAllocation::HostHasVirgl() const
+{
+    return m_adapter->HasVirgl();
+}
+
 VOID VioGpuAllocation::CreateBlob(UINT ctx_id)
 {
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s res_id=%d IsBlob=%d\n", __FUNCTION__, m_Id, m_IsBlob));
@@ -705,7 +723,8 @@ VOID VioGpuAllocation::CreateBlob(UINT ctx_id)
 
     if (IsCreated()) return;
 
-    bool ok = m_adapter->ctrlQueue.CreateResourceBlob(m_Id, ctx_id, &m_Blob.Options, m_Size);
+    VIOGPU_RESOURCE_BLOB_OPTIONS options = CreateOptions();
+    bool ok = m_adapter->ctrlQueue.CreateResourceBlob(m_Id, ctx_id, &options, m_Size);
     m_Blob.Created = ok;
 }
 
@@ -762,6 +781,8 @@ BOOLEAN VioGpuAllocation::UnmapBlobLocked(UINT ctx_id, void (*complete_cb)(void 
     // INVALID_RESOURCE_ID. Gating on the local Mapped flag matches the host
     // semantics and makes Close idempotent across cross-context sharers.
     if (!m_Blob.Mapped) return FALSE;
+    // CpuBlt's kernel mapping reads the window until the destructor, whose unref ends the host's mapping.
+    if (m_KmdShmem.KernelVa != NULL) return FALSE;
     if (m_Id == 0)
     {
         // Phantom allocations (shared-registry backing) never created a
@@ -803,6 +824,208 @@ BOOLEAN VioGpuAllocation::UnmapBlob(UINT ctx_id, void (*complete_cb)(void *, voi
     auto lock_guard = LockGuard();
     if (!m_Blob.Mapped) return FALSE;
     return UnmapBlobLocked(ctx_id, complete_cb, complete_ctx);
+}
+
+// An MDL over physical pages the caller vouches for, mapped into the kernel, cached (as the host and the CPU map them).
+static UCHAR *MapPages(const ULONGLONG *pages, ULONGLONG first, size_t count, PMDL *out)
+{
+    PMDL mdl = IoAllocateMdl(NULL, (ULONG)(count << PAGE_SHIFT), FALSE, FALSE, NULL);
+    if (mdl == NULL)
+    {
+        return NULL;
+    }
+    PPFN_NUMBER pfns = MmGetMdlPfnArray(mdl);
+    for (size_t i = 0; i < count; i++)
+    {
+        pfns[i] = (PFN_NUMBER)(pages ? pages[i] >> PAGE_SHIFT : (first >> PAGE_SHIFT) + i);
+    }
+    mdl->MdlFlags |= MDL_PAGES_LOCKED;
+    PVOID va = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached, NULL, FALSE, NormalPagePriority | MdlMappingNoExecute);
+    if (va == NULL)
+    {
+        IoFreeMdl(mdl);
+        return NULL;
+    }
+    *out = mdl;
+    return (UCHAR *)va;
+}
+
+UCHAR *VioGpuAllocation::CpuMapLocked(PMDL *temp)
+{
+    const size_t total = (size_t)((m_Size + PAGE_SIZE - 1) >> PAGE_SHIFT);
+    *temp = NULL;
+    if (total == 0 || total >= (1u << (32 - PAGE_SHIFT)))
+    {
+        return NULL;
+    }
+    if (!m_IsBlob)
+    {
+        if (m_GpummuPages != NULL && m_GpummuFilled == total)
+        {
+            return MapPages(m_GpummuPages, 0, total, temp);
+        }
+        if (m_pMDL != NULL && m_pageCount >= total)
+        {
+            ULONGLONG *pages = new (NonPagedPoolNx) ULONGLONG[total];
+            if (pages == NULL)
+            {
+                return NULL;
+            }
+            for (size_t i = 0; i < total; i++)
+            {
+                pages[i] = (ULONGLONG)MmGetMdlPfnArray(m_pMDL)[m_pageOffset + i] << PAGE_SHIFT;
+            }
+            UCHAR *va = MapPages(pages, 0, total, temp);
+            delete[] pages;
+            return va;
+        }
+        return NULL;
+    }
+    if (m_KmdShmem.KernelVa != NULL)
+    {
+        return (UCHAR *)m_KmdShmem.KernelVa;
+    }
+    if (!m_IsShared || !m_Blob.Created)
+    {
+        return NULL;
+    }
+    // Once placed, the window is kept even if the map fails (one that timed out may still happen) and tried again at the
+    // next blt; the destructor gives it back, after the unref that ends the host's mapping.
+    if (!m_KmdShmem.Placed)
+    {
+        ULONGLONG off = m_adapter->ShmemAlloc((SIZE_T)m_Size);
+        if (off == (ULONGLONG)-1)
+        {
+            return NULL;
+        }
+        m_Blob.MapOffset = off;
+        m_KmdShmem.MapSize = (SIZE_T)m_Size;
+        m_KmdShmem.Placed = TRUE;
+    }
+    if (!m_Blob.Mapped)
+    {
+        if (!m_adapter->ctrlQueue.ResourceMapBlobSync(m_Id, 0, m_Blob.MapOffset))
+        {
+            return NULL;
+        }
+        m_Blob.Mapped = TRUE;
+    }
+    m_KmdShmem.KernelVa = MapPages(NULL, m_adapter->GetShmemPA() + m_Blob.MapOffset, total, &m_KmdShmem.KernelMdl);
+    return (UCHAR *)m_KmdShmem.KernelVa;
+}
+
+// The orders of the colours in a 32-bit pixel that CpuBlt knows.
+enum PixelOrder
+{
+    BlueFirst,
+    RedFirst,
+    RedFirst10,
+    OtherOrder
+};
+
+static PixelOrder OrderOf(ULONG format)
+{
+    switch (format)
+    {
+        case VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM:
+        case VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM:
+            return BlueFirst;
+        case VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM:
+        case VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM:
+            return RedFirst;
+        case VIRTIO_GPU_FORMAT_R10G10B10A2_UNORM:
+            return RedFirst10;
+        default:
+            return OtherOrder;
+    }
+}
+
+BOOLEAN VioGpuAllocation::CpuBlt(VioGpuAllocation *src, const RECT *rects, UINT count, LONG dx, LONG dy)
+{
+    PMDL srcTemp = NULL, dstTemp = NULL;
+    UCHAR *from, *to;
+    ULONG srcStride = 0, dstStride = 0;
+    ULONGLONG srcBase = 0, dstBase = 0;
+    PixelOrder order[2] = {OtherOrder, OtherOrder};
+    BOOLEAN known = FALSE;
+    LONGLONG w[2], h[2];
+
+    if (src == this)
+    {
+        return FALSE;
+    }
+    // One lock at a time: a mapping of the source is kept until it is destroyed, which its device's present holds off.
+    {
+        auto guard = src->LockGuard();
+        from = src->GetTransferLayout(0, 0, &srcStride, &srcBase) ? src->CpuMapLocked(&srcTemp) : NULL;
+        w[0] = src->m_IsBlob ? src->m_Blob.Info.width : src->m_3dOptions.width;
+        h[0] = src->m_IsBlob ? src->m_Blob.Info.height : src->m_3dOptions.height;
+        order[0] = OrderOf(src->m_IsBlob ? src->m_Blob.Info.format : src->m_3dOptions.format);
+    }
+    if (from != NULL)
+    {
+        // The destination's pages must stay its own during the copy.
+        auto guard = LockGuard();
+        to = GetTransferLayout(0, 0, &dstStride, &dstBase) ? CpuMapLocked(&dstTemp) : NULL;
+        w[1] = m_IsBlob ? m_Blob.Info.width : m_3dOptions.width;
+        h[1] = m_IsBlob ? m_Blob.Info.height : m_3dOptions.height;
+        order[1] = OrderOf(m_IsBlob ? m_Blob.Info.format : m_3dOptions.format);
+        known = order[0] == order[1] || (order[0] != OtherOrder && order[1] < RedFirst10);
+        for (UINT i = 0; to != NULL && known && i < count; i++)
+        {
+            const LONGLONG x0 = max((LONGLONG)rects[i].left, max(0LL, -(LONGLONG)dx));
+            const LONGLONG y0 = max((LONGLONG)rects[i].top, max(0LL, -(LONGLONG)dy));
+            const LONGLONG x1 = min((LONGLONG)rects[i].right, min(w[1], w[0] - dx));
+            const LONGLONG y1 = min((LONGLONG)rects[i].bottom, min(h[1], h[0] - dy));
+            for (LONGLONG y = y0; x0 < x1 && y < y1; y++)
+            {
+                const ULONGLONG s = srcBase + (ULONGLONG)(y + dy) * srcStride + (ULONGLONG)(x0 + dx) * 4;
+                const ULONGLONG d = dstBase + (ULONGLONG)y * dstStride + (ULONGLONG)x0 * 4;
+                const ULONGLONG n = (ULONGLONG)(x1 - x0) * 4;
+                if (n > src->m_Size || s > src->m_Size - n || n > m_Size || d > m_Size - n)
+                {
+                    break;
+                }
+                if (order[0] == order[1])
+                {
+                    RtlCopyMemory(to + d, from + s, (SIZE_T)n);
+                    continue;
+                }
+                const ULONG *__restrict p = (const ULONG *)(from + s);
+                ULONG *__restrict q = (ULONG *)(to + d);
+                for (LONGLONG x = 0; x < x1 - x0; x++)
+                {
+                    ULONG v = p[x];
+                    if (order[0] == RedFirst10)
+                    {
+                        // The upper 8 bits of each colour, to red first.
+                        v = 0xff000000 | (v >> 22 & 0xff) << 16 | (v >> 12 & 0xff) << 8 | (v >> 2 & 0xff);
+                        if (order[1] == RedFirst)
+                        {
+                            q[x] = v;
+                            continue;
+                        }
+                    }
+                    q[x] = (v & 0xff00ff00) | (v >> 16 & 0xff) | (v & 0xff) << 16;
+                }
+            }
+        }
+        if (dstTemp != NULL)
+        {
+            MmUnmapLockedPages(to, dstTemp);
+            IoFreeMdl(dstTemp);
+        }
+    }
+    else
+    {
+        to = NULL;
+    }
+    if (srcTemp != NULL)
+    {
+        MmUnmapLockedPages(from, srcTemp);
+        IoFreeMdl(srcTemp);
+    }
+    return from != NULL && to != NULL && known;
 }
 
 VioGpuAllocationLockGuard::VioGpuAllocationLockGuard(VioGpuAllocation *allocation) : m_Allocation(allocation)
@@ -880,6 +1103,10 @@ void VioGpuAllocation::FlushToScreen(UINT scan_id)
     } else {
         DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s scanout 3d res_id=%d %dx%d\n", __FUNCTION__, m_Id, m_3dOptions.width, m_3dOptions.height));
         m_adapter->ctrlQueue.SetScanout(scan_id, m_Id, m_3dOptions.width, m_3dOptions.height, 0, 0);
+        if (!m_adapter->HasVirgl())
+        {
+            m_adapter->ctrlQueue.TransferToHost2D(m_Id, 0, m_3dOptions.width, m_3dOptions.height, 0, 0);
+        }
         m_adapter->ctrlQueue.ResFlush(m_Id, m_3dOptions.width, m_3dOptions.height, 0, 0);
     }
 

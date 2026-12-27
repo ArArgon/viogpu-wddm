@@ -126,6 +126,11 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
 
     // The KMD-owned shmem window placement is latched, making it the single
     // authority for this blob's map offset.
+    // The KMD alone places the blob in the BAR window: CpuBlt does it for shared ones.
+    inline BOOL IsKmdPlacedClass() const
+    {
+        return IsMappable() || m_IsShared;
+    }
     inline BOOL IsKmdShmemPlaced() const
     {
         return m_KmdShmem.Placed;
@@ -190,6 +195,20 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
     NTSTATUS EscapeReleaseWindow(VioGpuDevice *pDevice);
 
     VOID CreateBlob(UINT ctx_id);
+    BOOLEAN HostHasVirgl() const;
+    // The options of RESOURCE_CREATE_BLOB: on a host without VirGL a shared texture is made mappable too, for CpuBlt.  Its own flags stay
+    // as they are, so the escapes still refuse to hand it to a program.
+    VIOGPU_RESOURCE_BLOB_OPTIONS CreateOptions() const
+    {
+        VIOGPU_RESOURCE_BLOB_OPTIONS o = m_Blob.Options;
+        if (m_IsShared && !HostHasVirgl())
+        {
+            o.blob_flags |= VIOGPU_BLOB_FLAG_USE_MAPPABLE;
+        }
+        return o;
+    }
+    // Copy rectangles of this allocation from `src` with the CPU; PASSIVE_LEVEL.  FALSE if either has no memory to reach.
+    BOOLEAN CpuBlt(VioGpuAllocation *src, const RECT *rects, UINT count, LONG dx, LONG dy);
     // Return TRUE if a host map/unmap command was actually issued (so
     // complete_cb will fire from the queue-completion DPC), FALSE if the
     // blob was already in the requested state and no host round-trip --
@@ -238,6 +257,9 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
     VioGpuAllocationLockGuard LockGuard() {
         return VioGpuAllocationLockGuard{this};
     }
+
+    // The pixels in system memory or the host window.  *temp is a mapping the caller unmaps, NULL if it is kept.
+    UCHAR *CpuMapLocked(PMDL *temp);
 
     VOID Lock();
     VOID Unlock();
@@ -295,6 +317,9 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
         BOOLEAN Placed = FALSE;
         SIZE_T MapSize = 0;
         KmdShmemMapping *Maps = NULL;
+        // CpuBlt's own mapping of a shared texture.
+        PMDL KernelMdl = NULL;
+        PVOID KernelVa = NULL;
     } m_KmdShmem;
 
   private:

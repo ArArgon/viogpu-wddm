@@ -88,6 +88,34 @@ NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDevic
 
     UCHAR *dmaBuf = (UCHAR *)pPresent->pDmaBuffer;
 
+    if (!m_pAdapter->HasVirgl())
+    {
+        // The commander copies the pixels itself: the user-mode driver has waited for the frame's GPU work.
+        const UINT fixed = sizeof(VIOGPU_COMMAND_HDR) + sizeof(VIOGPU_CPU_BLT_CMD);
+        if (pPresent->DmaSize < fixed + sizeof(RECT))
+        {
+            return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+        }
+        const BOOLEAN each = pPresent->SubRectCnt <= (pPresent->DmaSize - fixed) / sizeof(RECT);
+        VIOGPU_COMMAND_HDR *hdr = (VIOGPU_COMMAND_HDR *)dmaBuf;
+        VIOGPU_CPU_BLT_CMD *blt = (VIOGPU_CPU_BLT_CMD *)(hdr + 1);
+        RECT *rects = (RECT *)(blt + 1);
+        blt->dx = pPresent->SrcRect.left - pPresent->DstRect.left;
+        blt->dy = pPresent->SrcRect.top - pPresent->DstRect.top;
+        blt->count = each ? pPresent->SubRectCnt : 1;
+        rects[0] = pPresent->DstRect;
+        if (each)
+        {
+            RtlCopyMemory(rects, pPresent->pDstSubRects, blt->count * sizeof(RECT));
+        }
+        hdr->type = VIOGPU_CMD_CPU_BLT;
+        hdr->size = sizeof(*blt) + blt->count * sizeof(RECT);
+        hdr->flags = 0;
+        hdr->ring_idx = 0;
+        pPresent->pDmaBuffer = (UCHAR *)(hdr + 1) + hdr->size;
+        return STATUS_SUCCESS;
+    }
+
     // The virgl shadow context is normally created by the UMD's
     // VIOGPU_CTX_INIT escape (VioGpu3DEscape). The GDI/System device that
     // carries the basic-model shadow->primary blt presents never runs that
@@ -548,6 +576,10 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
         if (pPresent->pDmaBuffer && dst && src)
         {
             char *bodyStart = (char *)pPresent->pDmaBuffer;
+            if (!m_pAdapter->HasVirgl())
+            {
+                cmd->SetKmdAuthored();
+            }
             GenerateBltPresent(pPresent, src, dst);
             // Carry the just-built body to SubmitCommandVirtual by
             // value (the submit DDI only sees a GPU VA in the virtual model).
@@ -818,7 +850,8 @@ VioGpuDeviceAllocation::VioGpuDeviceAllocation(VioGpuDevice *device, VioGpuAlloc
                                        create_ctx,
                                        device->m_Context.GetCapset(),
                                        allocation->m_Blob.Options.blob_id));
-        bool ok = m_pDevice->GetCtrlQueue()->CreateResourceBlob(m_pAllocation->GetId(), create_ctx, &m_pAllocation->m_Blob.Options, m_pAllocation->m_Size);
+        VIOGPU_RESOURCE_BLOB_OPTIONS options = m_pAllocation->CreateOptions();
+        bool ok = m_pDevice->GetCtrlQueue()->CreateResourceBlob(m_pAllocation->GetId(), create_ctx, &options, m_pAllocation->m_Size);
         m_pAllocation->m_Blob.Created = ok;
     }
 
@@ -829,7 +862,8 @@ VioGpuDeviceAllocation::VioGpuDeviceAllocation(VioGpuDevice *device, VioGpuAlloc
     // attach to (the UMD's transport-context import rig covers the open
     // in that case); skip rather than name a nonexistent ctx.  A
     // residency-only blob (id 0) names no host resource.
-    if (!m_pDevice->m_Context.IsEmpty() && m_pAllocation->GetId() != 0)
+    if (!m_pDevice->m_Context.IsEmpty() && m_pAllocation->GetId() != 0 &&
+        (m_pAllocation->IsBlob() || m_pAllocation->HostHasVirgl()))
     {
         m_pDevice->GetCtrlQueue()->CtxResource(true, m_pDevice->m_Context.GetId(), m_pAllocation->GetId());
         m_attached = true;

@@ -445,6 +445,28 @@ void VioGpuCommand::Run()
                     return;
                 }
 
+            case VIOGPU_CMD_CPU_BLT:
+                {
+                    const VIOGPU_CPU_BLT_CMD *blt = (const VIOGPU_CPU_BLT_CMD *)cmdBody;
+                    if (!m_KmdAuthored || cmdHdr->size < sizeof(*blt) ||
+                        blt->count > (cmdHdr->size - sizeof(*blt)) / sizeof(RECT) ||
+                        m_allocationsLength <= DXGK_PRESENT_DESTINATION_INDEX ||
+                        m_allocations[DXGK_PRESENT_SOURCE_INDEX] == NULL ||
+                        m_allocations[DXGK_PRESENT_DESTINATION_INDEX] == NULL ||
+                        !m_allocations[DXGK_PRESENT_DESTINATION_INDEX]->CpuBlt(m_allocations[DXGK_PRESENT_SOURCE_INDEX],
+                                                                               (const RECT *)(blt + 1), blt->count,
+                                                                               blt->dx, blt->dy))
+                    {
+                        DbgPrint(TRACE_LEVEL_ERROR, ("%s fence_id=%d blt not copied\n", __FUNCTION__, m_FenceId));
+                    }
+                    else
+                    {
+                        // The pixels came after the present that armed the flip: show them.
+                        m_pAdapter->vidpn.RearmFlipIfScanout(m_allocations[DXGK_PRESENT_DESTINATION_INDEX]);
+                    }
+                    break;
+                }
+
             case VIOGPU_CMD_TRANSFER_TO_HOST:
             case VIOGPU_CMD_TRANSFER_FROM_HOST:
                 {
@@ -1070,7 +1092,7 @@ NTSTATUS VioGpuCommander::Patch(const DXGKARG_PATCH *pPatch)
             // clear overwrite the offset the escape is publishing.  Every
             // blob the escape places is mappable, so declining the whole
             // class leaves no writer to race.
-            if (allocation->IsMappable())
+            if (allocation->IsKmdPlacedClass())
             {
                 ULONGLONG vidmmOff = allocList->PhysicalAddress.QuadPart - VioGpuAdapter::SHMEM_GPU_BASE_VA;
                 if (vidmmOff != allocation->m_Blob.MapOffset)
