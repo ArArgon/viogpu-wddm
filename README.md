@@ -178,6 +178,13 @@ variables or MSBuild properties:
 Whatever is neither set nor found is stamped `unknown`; nothing fails for lack
 of a stamp.
 
+## Credits for this fork's fixes
+
+The two changes against freezes on Windows 11 ("report two nodes" and "hold the
+present locks above the device's interrupt level") follow the analysis and
+patch that chieund posted in
+[utmapp/viogpu-wddm issue 14](https://github.com/utmapp/viogpu-wddm/issues/14).
+
 ## Signing
 
 The build does not produce an installable signature. The WDK test-signs the
