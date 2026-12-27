@@ -158,6 +158,12 @@ class VioGpuVidPN
 
     PHYSICAL_ADDRESS m_sourceAddress = {0};
     VioGpuAllocation *m_sourceRes = NULL;
+
+  public:
+    void ForgetSource(VioGpuAllocation *a);
+    bool IsShown(const VioGpuAllocation *a) const { return m_sourceRes == a; }
+
+  private:
     volatile LONG m_shouldFlip = 0;
 
 

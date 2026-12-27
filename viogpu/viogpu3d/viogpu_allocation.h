@@ -56,6 +56,7 @@ class VioGpuAllocation
     {
         return m_options.height;
     }
+    const VIOGPU_RESOURCE_OPTIONS *GetOptions(void) const { return &m_options; }
     UINT GetFormat(void) const
     {
         return m_options.format;
@@ -159,6 +160,7 @@ class VioGpuAllocation
         PEPROCESS Process;
         HANDLE ProcessId;
         PVOID UserVa;
+        PMDL Mdl;
         ULONGLONG Size;
         ULONG MapInfo;
         ULONG RefCount;

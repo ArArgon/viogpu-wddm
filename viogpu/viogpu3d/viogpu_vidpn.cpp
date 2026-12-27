@@ -139,6 +139,10 @@ NTSTATUS VioGpuVidPN::Stop(void)
 
 NTSTATUS VioGpuVidPN::AcquirePostDisplayOwnership()
 {
+#if DXGKDDI_INTERFACE_VERSION < DXGKDDI_INTERFACE_VERSION_WIN8
+    RtlZeroMemory(&m_SystemDisplayInfo, sizeof(m_SystemDisplayInfo));
+    return STATUS_SUCCESS; // Windows 7 hands over no boot picture; Start() falls back to its default mode
+#else
     NTSTATUS Status = m_pDxgkInterface->DxgkCbAcquirePostDisplayOwnership(m_pDxgkInterface->DeviceHandle,
                                                                           &m_SystemDisplayInfo);
     if (!NT_SUCCESS(Status))
@@ -151,6 +155,7 @@ NTSTATUS VioGpuVidPN::AcquirePostDisplayOwnership()
     }
 
     return Status;
+#endif
 }
 
 void VioGpuVidPN::ReleasePostDisplayOwnership(D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
@@ -683,7 +688,7 @@ void VioGpuVidPN::CreateFrameBufferObj(PVIDEO_MODE_INFORMATION pModeInfo, CURREN
              ("---> %s - (%d -> %d)\n", __FUNCTION__, pCurrentMode->DispInfo.ColorFormat, format));
     resid = m_pAdapter->resourceIdr.GetId();
     m_pAdapter->ctrlQueue.CreateResource(resid, format, pModeInfo->VisScreenWidth, pModeInfo->VisScreenHeight);
-    obj = new (NonPagedPoolNx) VioGpuObj();
+    obj = new (NonPagedPool) VioGpuObj();
     if (!obj->Init(size, &m_pAdapter->frameSegment))
     {
         DbgPrint(TRACE_LEVEL_FATAL, ("<--- %s Failed to init obj size = %d\n", __FUNCTION__, size));
@@ -736,7 +741,7 @@ BOOLEAN VioGpuVidPN::GpuObjectAttach(UINT res_id, VioGpuObj *obj)
     UINT size = 0;
     sgl = obj->GetSGList();
     size = sizeof(GPU_MEM_ENTRY) * sgl->NumberOfElements;
-    ents = reinterpret_cast<PGPU_MEM_ENTRY>(new (NonPagedPoolNx) BYTE[size]);
+    ents = reinterpret_cast<PGPU_MEM_ENTRY>(new (NonPagedPool) BYTE[size]);
 
     if (!ents)
     {
@@ -873,7 +878,7 @@ VioGpuVidPN::RecommendFunctionalVidPn(_In_ CONST DXGKARG_RECOMMENDFUNCTIONALVIDP
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
 
-    VIOGPU_ASSERT(pRecommendFunctionalVidPn == NULL);
+    UNREFERENCED_PARAMETER(pRecommendFunctionalVidPn);
 
     return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
 }
@@ -962,6 +967,14 @@ NTSTATUS VioGpuVidPN::AddSingleSourceMode(_In_ CONST DXGK_VIDPNSOURCEMODESET_INT
     return STATUS_SUCCESS;
 }
 
+static VIDEO_MODE_INFORMATION LargestMode(void)
+{
+    VIDEO_MODE_INFORMATION m = {0};
+    m.VisScreenWidth = 3840;
+    m.VisScreenHeight = 2160;
+    return m;
+}
+
 VOID VioGpuVidPN::BuildVideoSignalInfo(D3DKMDT_VIDEO_SIGNAL_INFO *pVideoSignalInfo, PVIDEO_MODE_INFORMATION pModeInfo)
 {
     PAGED_CODE();
@@ -1002,9 +1015,10 @@ NTSTATUS VioGpuVidPN::AddSingleTargetMode(_In_ CONST DXGK_VIDPNTARGETMODESET_INT
     D3DKMDT_VIDPN_TARGET_MODE *pVidPnTargetModeInfo = NULL;
     NTSTATUS Status = STATUS_SUCCESS;
 
-    for (UINT ModeIndex = 0; ModeIndex < GetModeCount(); ++ModeIndex)
+    VIDEO_MODE_INFORMATION largest = LargestMode();
+    for (UINT ModeIndex = 0; ModeIndex <= GetModeCount(); ++ModeIndex)
     {
-        PVIDEO_MODE_INFORMATION pModeInfo = &m_ModeInfo[ModeIndex];
+        PVIDEO_MODE_INFORMATION pModeInfo = ModeIndex < GetModeCount() ? &m_ModeInfo[ModeIndex] : &largest;
         pVidPnTargetModeInfo = NULL;
         Status = pVidPnTargetModeSetInterface->pfnCreateNewModeInfo(hVidPnTargetModeSet, &pVidPnTargetModeInfo);
         if (!NT_SUCCESS(Status))
@@ -1099,9 +1113,10 @@ NTSTATUS VioGpuVidPN::AddSingleMonitorMode(_In_ CONST DXGKARG_RECOMMENDMONITORMO
         return Status;
     }
 
-    for (UINT Idx = 0; Idx < GetModeCount(); ++Idx)
+    VIDEO_MODE_INFORMATION largest = LargestMode();
+    for (UINT Idx = 0; Idx <= GetModeCount(); ++Idx)
     {
-        pVbeModeInfo = &m_ModeInfo[Idx];
+        pVbeModeInfo = Idx < GetModeCount() ? &m_ModeInfo[Idx] : &largest;
 
         Status = pRecommendMonitorModes->pMonitorSourceModeSetInterface->pfnCreateNewModeInfo(pRecommendMonitorModes->hMonitorSourceModeSet,
                                                                                               &pMonitorSourceMode);
@@ -2033,6 +2048,12 @@ VOID VioGpuVidPN::StopVsyncTimer(void)
     }
 }
 
+void VioGpuVidPN::ForgetSource(VioGpuAllocation *a)
+{
+    if (InterlockedCompareExchangePointer((PVOID volatile *)&m_sourceRes, NULL, a) == a)
+        KeFlushQueuedDpcs(); // Flip may be drawing it on another processor
+}
+
 void VioGpuVidPN::Flip()
 {
     if (InterlockedExchange(&m_shouldFlip, 0))
@@ -2042,11 +2063,12 @@ void VioGpuVidPN::Flip()
          * twice, and each flush stalls the host's command processing until its
          * display has drawn. */
         const LONG flipped = InterlockedExchange(&m_flippedResId, 0);
-        if (m_sourceRes != NULL)
+        VioGpuAllocation *res = *(VioGpuAllocation *volatile *)&m_sourceRes; // once: ForgetSource may clear it
+        if (res != NULL)
         {
-            if ((UINT)flipped != m_sourceRes->GetId())
+            if ((UINT)flipped != res->GetId())
             {
-                m_sourceRes->FlushToScreen(0);
+                res->FlushToScreen(0);
             }
         }
         else

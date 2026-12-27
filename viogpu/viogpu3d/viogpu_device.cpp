@@ -259,7 +259,7 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
                 return STATUS_NOT_SUPPORTED;
             }
 
-            VioGpuCommand *cmd = new (NonPagedPoolNx) VioGpuCommand(m_pAdapter);
+            VioGpuCommand *cmd = new (NonPagedPool) VioGpuCommand(m_pAdapter);
             if (!cmd)
             {
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -317,7 +317,7 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
               pPresent->Flags.LinearToSrgb ? "LinearToSrgb" : "",
               pPresent->Flags.Rotate ? "Rotate" : ""));
 
-    VioGpuCommand *cmd = new (NonPagedPoolNx) VioGpuCommand(m_pAdapter);
+    VioGpuCommand *cmd = new (NonPagedPool) VioGpuCommand(m_pAdapter);
     if (!cmd)
     {
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -384,7 +384,8 @@ NTSTATUS VioGpuDevice::Present(_Inout_ DXGKARG_PRESENT *pPresent)
     {
         // A blob source is copied with the CPU whichever context presents it: legacy blt-model presents come on the
         // D3D runtime's own device, which never takes a capset, and a virgl copy cannot read a Venus blob.
-        if (IsVenusContext() || (src && src->IsBlob()))
+        // This host has no virgl: every copy is the processor's.
+        if (src && dst)
         {
             NTSTATUS stageStatus =
                 cmd->SetCpuCopyBlt(src, dst, &pPresent->SrcRect,
@@ -609,7 +610,7 @@ NTSTATUS VioGpuDevice::Render(DXGKARG_RENDER *pRender)
         return STATUS_INVALID_PARAMETER;
     }
 
-    VioGpuCommand *cmd = new (NonPagedPoolNx) VioGpuCommand(m_pAdapter);
+    VioGpuCommand *cmd = new (NonPagedPool) VioGpuCommand(m_pAdapter);
     if (!cmd)
     {
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -690,7 +691,7 @@ NTSTATUS VioGpuDevice::OpenAllocation(_In_ CONST DXGKARG_OPENALLOCATION *pOpenAl
             }
         }
 
-        VioGpuDeviceAllocation *devAlloc = new (NonPagedPoolNx) VioGpuDeviceAllocation(this, allocation);
+        VioGpuDeviceAllocation *devAlloc = new (NonPagedPool) VioGpuDeviceAllocation(this, allocation);
         if (!devAlloc)
         {
             DbgPrint(TRACE_LEVEL_ERROR, ("%s failed to create device allocation\n", __FUNCTION__));

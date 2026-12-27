@@ -84,7 +84,7 @@ typedef struct _CTRL_QUEUE_WAIT_CTX
 
 static PCTRL_QUEUE_WAIT_CTX CtrlQueueAllocWaitCtx(void)
 {
-    PCTRL_QUEUE_WAIT_CTX ctx = new (NonPagedPoolNx) CTRL_QUEUE_WAIT_CTX();
+    PCTRL_QUEUE_WAIT_CTX ctx = new (NonPagedPool) CTRL_QUEUE_WAIT_CTX();
     if (!ctx)
     {
         return NULL;
@@ -399,7 +399,7 @@ BOOLEAN CtrlQueue::AskDisplayInfo(PGPU_VBUFFER *buf)
         *buf = NULL;
     }
 
-    resp_buf = reinterpret_cast<PGPU_RESP_DISP_INFO>(new (NonPagedPoolNx) BYTE[sizeof(GPU_RESP_DISP_INFO)]);
+    resp_buf = reinterpret_cast<PGPU_RESP_DISP_INFO>(new (NonPagedPool) BYTE[sizeof(GPU_RESP_DISP_INFO)]);
 
     if (!resp_buf)
     {
@@ -442,7 +442,7 @@ BOOLEAN CtrlQueue::AskEdidInfo(PGPU_VBUFFER *buf, UINT id)
         *buf = NULL;
     }
 
-    resp_buf = reinterpret_cast<PGPU_RESP_EDID>(new (NonPagedPoolNx) BYTE[sizeof(GPU_RESP_EDID)]);
+    resp_buf = reinterpret_cast<PGPU_RESP_EDID>(new (NonPagedPool) BYTE[sizeof(GPU_RESP_EDID)]);
 
     if (!resp_buf)
     {
@@ -511,7 +511,7 @@ BOOLEAN CtrlQueue::AskCapsetInfo(PGPU_VBUFFER *buf, ULONG idx)
         *buf = NULL;
     }
 
-    resp_buf = reinterpret_cast<PGPU_RESP_CAPSET_INFO>(new (NonPagedPoolNx) BYTE[sizeof(GPU_RESP_CAPSET_INFO)]);
+    resp_buf = reinterpret_cast<PGPU_RESP_CAPSET_INFO>(new (NonPagedPool) BYTE[sizeof(GPU_RESP_CAPSET_INFO)]);
 
     if (!resp_buf)
     {
@@ -583,7 +583,7 @@ BOOLEAN CtrlQueue::AskCapset(PGPU_VBUFFER *buf, ULONG capset_id, ULONG capset_si
         *buf = NULL;
     }
 
-    resp_buf = reinterpret_cast<PGPU_RESP_CAPSET>(new (NonPagedPoolNx) BYTE[resp_size]);
+    resp_buf = reinterpret_cast<PGPU_RESP_CAPSET>(new (NonPagedPool) BYTE[resp_size]);
 
     if (!resp_buf)
     {
@@ -745,7 +745,7 @@ BOOLEAN CtrlQueue::ResourceMapBlob(UINT res_id, ULONGLONG offset, ULONG *map_inf
     PGPU_VBUFFER vbuf = NULL;
     PGPU_RESP_MAP_INFO resp_buf;
 
-    resp_buf = reinterpret_cast<PGPU_RESP_MAP_INFO>(new (NonPagedPoolNx) BYTE[sizeof(GPU_RESP_MAP_INFO)]);
+    resp_buf = reinterpret_cast<PGPU_RESP_MAP_INFO>(new (NonPagedPool) BYTE[sizeof(GPU_RESP_MAP_INFO)]);
     if (!resp_buf)
     {
         DbgPrint(TRACE_LEVEL_ERROR, ("---> %s ERROR Failed allocate %d bytes\n", __FUNCTION__, sizeof(GPU_RESP_MAP_INFO)));
@@ -845,6 +845,21 @@ void CtrlQueue::DestroyCtx(UINT ctx_id)
 }
 
 PAGED_CODE_SEG_END
+
+void CtrlQueue::UploadSurface2D(UINT res_id, UINT width, UINT height)
+{
+    PGPU_VBUFFER vbuf;
+    PGPU_RES_TRANSF_TO_HOST_2D cmd = (PGPU_RES_TRANSF_TO_HOST_2D)AllocCmd(&vbuf, sizeof(*cmd));
+    if (!cmd)
+        return;
+    RtlZeroMemory(cmd, sizeof(*cmd));
+    cmd->hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
+    cmd->resource_id = res_id;
+    cmd->r.width = width;
+    cmd->r.height = height;
+    if (QueueBufferFenced(vbuf))
+        ReleaseBuffer(vbuf);
+}
 
 UINT CtrlQueue::ResFlush(UINT res_id,
                          UINT width,
@@ -1768,7 +1783,7 @@ BOOLEAN VioGpuBuf::Init(_In_ UINT cnt)
 
     for (UINT i = 0; i < cnt; ++i)
     {
-        PGPU_VBUFFER pvbuf = reinterpret_cast<PGPU_VBUFFER>(new (NonPagedPoolNx) BYTE[VBUFFER_SIZE]);
+        PGPU_VBUFFER pvbuf = reinterpret_cast<PGPU_VBUFFER>(new (NonPagedPool) BYTE[VBUFFER_SIZE]);
         // FIXME
         RtlZeroMemory(pvbuf, VBUFFER_SIZE);
         if (pvbuf)
@@ -1878,7 +1893,7 @@ PGPU_VBUFFER VioGpuBuf::GetBuf(_In_ int size, _In_ int resp_size, _In_opt_ void 
 
     if (IsListEmpty(&m_FreeBufs))
     {
-        pbuf = reinterpret_cast<PGPU_VBUFFER>(new (NonPagedPoolNx) BYTE[VBUFFER_SIZE]);
+        pbuf = reinterpret_cast<PGPU_VBUFFER>(new (NonPagedPool) BYTE[VBUFFER_SIZE]);
         ++m_uCount;
     }
     else
@@ -2052,7 +2067,7 @@ BOOLEAN VioGpuMemSegment::Init(_In_ UINT size, _In_opt_ PPHYSICAL_ADDRESS pPAddr
 
     if ((pPAddr == NULL) || pPAddr->QuadPart == 0LL)
     {
-        m_pVAddr = new (NonPagedPoolNx) BYTE[size];
+        m_pVAddr = new (NonPagedPool) BYTE[size];
 
         if (!m_pVAddr)
         {
@@ -2093,7 +2108,7 @@ BOOLEAN VioGpuMemSegment::Init(_In_ UINT size, _In_opt_ PPHYSICAL_ADDRESS pPAddr
             return FALSE;
         }
     }
-    m_pSGList = reinterpret_cast<PSCATTER_GATHER_LIST>(new (NonPagedPoolNx) BYTE[sglsize]);
+    m_pSGList = reinterpret_cast<PSCATTER_GATHER_LIST>(new (NonPagedPool) BYTE[sglsize]);
     m_pSGList->NumberOfElements = 0;
     m_pSGList->Reserved = 0;
     //       m_pSAddr = reinterpret_cast<BYTE*>

@@ -308,10 +308,6 @@ NTSTATUS VioGpuCommand::SetCpuCopyBlt(VioGpuAllocation *src,
 
     // The destination is guest memory (a GDI window surface) or a blob, which MapCpuCopyBlt refuses unless the KMD
     // can map it: Desktop Duplication has dxgkrnl copy DWM's frame into the capturing process's shared surface.
-    if (!src->IsBlob())
-    {
-        return STATUS_NOT_SUPPORTED;
-    }
 
     m_cpuCopyBlt = TRUE;
     m_cpuCopySrc = src;
@@ -556,10 +552,6 @@ static NTSTATUS VioGpuCpuCopyBltPresent(VioGpuCommand *cmd,
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (!src->IsBlob())
-    {
-        return STATUS_NOT_SUPPORTED;
-    }
 
     const LONG src_width = srcRect->right - srcRect->left;
     const LONG src_height = srcRect->bottom - srcRect->top;
@@ -741,6 +733,13 @@ NTSTATUS VioGpuCommand::CopyCpuCopyBlt()
                   m_cpuCopySrc ? m_cpuCopySrc->GetId() : 0,
                   m_cpuCopyDst ? m_cpuCopyDst->GetId() : 0));
     }
+    else if (!m_cpuCopyDst->IsBlob())
+    {
+        const VIOGPU_RESOURCE_OPTIONS *o = m_cpuCopyDst->GetOptions();
+        m_pAdapter->ctrlQueue.UploadSurface2D(m_cpuCopyDst->GetId(), o->width, o->height);
+        if (m_pAdapter->vidpn.IsShown(m_cpuCopyDst))
+            m_pAdapter->ctrlQueue.ResFlush(m_cpuCopyDst->GetId(), o->width, o->height, 0, 0);
+    }
     ClearCpuCopyBlt();
     return status;
 }
@@ -910,7 +909,7 @@ void VioGpuCommand::Run()
                     PBYTE submitCmd = NULL;
                     if (protocolSize > 0)
                     {
-                        submitCmd = new (NonPagedPoolNx) BYTE[protocolSize];
+                        submitCmd = new (NonPagedPool) BYTE[protocolSize];
                         if (!submitCmd)
                         {
                             DbgPrint(TRACE_LEVEL_FATAL,
@@ -999,6 +998,7 @@ void VioGpuCommand::Run()
                     }
                     else
                     {
+                        m_pAdapter->ctrlQueue.UploadSurface2D(flipCmd->res_id, flipCmd->width, flipCmd->height);
                         m_pAdapter->ctrlQueue.SetScanout(flipCmd->scan_id,
                                                          flipCmd->res_id,
                                                          flipCmd->width,
@@ -1071,7 +1071,7 @@ NTSTATUS VioGpuCommand::AttachAllocations(DXGK_ALLOCATIONLIST *allocationList, U
         return STATUS_INVALID_PARAMETER;
     }
 
-    m_allocations = new (NonPagedPoolNx) VioGpuAllocation *[allocationListLength];
+    m_allocations = new (NonPagedPool) VioGpuAllocation *[allocationListLength];
     if (!m_allocations)
     {
         DbgPrint(TRACE_LEVEL_ERROR,
@@ -1329,7 +1329,7 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
 
     if (!cmd)
     {
-        cmd = new (NonPagedPoolNx) VioGpuCommand(m_pAdapter);
+        cmd = new (NonPagedPool) VioGpuCommand(m_pAdapter);
         if (!cmd)
         {
             DbgPrint(TRACE_LEVEL_ERROR,

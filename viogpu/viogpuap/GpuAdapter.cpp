@@ -206,8 +206,6 @@ bool GpuAdapter::GetCurrentResolution(PVIOGPU_DISP_MODE mode)
 
 bool GpuAdapter::GetCustomResolution(PVIOGPU_DISP_MODE pmode)
 {
-    PrintMessage(L"%ws\n", __FUNCTIONW__);
-
     if (m_hAdapter && pmode)
     {
         VIOGPU_ESCAPE data{0};
@@ -224,7 +222,6 @@ bool GpuAdapter::GetCustomResolution(PVIOGPU_DISP_MODE pmode)
         {
             pmode->XResolution = data.Resolution.XResolution;
             pmode->YResolution = data.Resolution.YResolution;
-            PrintMessage(L"%ws (%dx%d)\n", __FUNCTIONW__, pmode->XResolution, pmode->YResolution);
             return true;
         }
         PrintMessage(L"D3DKMTEscape failed with status = 0x%0X\n", status);
@@ -236,16 +233,23 @@ bool GpuAdapter::SetResolution(PVIOGPU_DISP_MODE mode)
 {
     PrintMessage(L"%ws\n", __FUNCTIONW__);
 
+    if (!GetDisplayConfig(m_Index))
+    {
+        return false;
+    }
     int ix = m_pDisplayPathInfo[m_Index].sourceInfo.modeInfoIdx;
     PrintMessage(L"%ws m_Index %d %d (%dx%d)\n", __FUNCTIONW__, m_Index, ix, mode->XResolution, mode->YResolution);
     m_pDisplayModeInfo[ix].sourceMode.width = mode->XResolution;
     m_pDisplayModeInfo[ix].sourceMode.height = mode->YResolution;
-    SetDisplayConfig(m_PathArrayElements,
-                     m_pDisplayPathInfo,
-                     m_ModeInfoArrayElements,
-                     m_pDisplayModeInfo,
-                     SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
-    return true;
+    // The enumeration flag puts the new size in the list Windows shows to programs.
+    LONG err = SetDisplayConfig(m_PathArrayElements,
+                                m_pDisplayPathInfo,
+                                m_ModeInfoArrayElements,
+                                m_pDisplayModeInfo,
+                                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE |
+                                    SDC_FORCE_MODE_ENUMERATION);
+    PrintMessage(L"%ws SetDisplayConfig = %d\n", __FUNCTIONW__, err);
+    return err == ERROR_SUCCESS;
 }
 
 void GpuAdapter::Run()
@@ -254,21 +258,43 @@ void GpuAdapter::Run()
 
     if (m_hThread != NULL && m_hStopEvent != NULL && m_hResolutionEvent != NULL)
     {
+        // The driver only pulses its event, so a size asked for while the previous one is being set, or before this
+        // program started, would be lost: compare sizes, and look again twice a second. A size the user picks stays,
+        // because only a new request of the host is applied.
         const HANDLE handles[] = {m_hStopEvent, m_hResolutionEvent};
-        while (1)
+        VIOGPU_DISP_MODE done = {0}, wanted = {0};
+        UINT tries = 0;
+        DWORD wait = 0;
+        while (WaitForMultipleObjects(2, handles, FALSE, wait) != WAIT_OBJECT_0)
         {
-            if (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0)
+            VIOGPU_DISP_MODE custom = {0}, current = {0};
+            wait = 500;
+            if (!GetCustomResolution(&custom) ||
+                (custom.XResolution == done.XResolution && custom.YResolution == done.YResolution))
             {
-                break;
+                continue;
             }
-            VIOGPU_DISP_MODE custom = {0};
+            if (custom.XResolution != wanted.XResolution || custom.YResolution != wanted.YResolution)
+            {
+                wanted = custom;
+                tries = 0;
+            }
             UpdateDisplayConfig();
-            if (GetCustomResolution(&custom))
+            if (GetCurrentResolution(&current) && current.XResolution == wanted.XResolution &&
+                current.YResolution == wanted.YResolution)
             {
-                VIOGPU_DISP_MODE current = {0};
-                GetCurrentResolution(&current);
-                SetResolution(&custom);
+                done = wanted;
             }
+            else if (!SetResolution(&wanted))
+            {
+                continue; // no access to the desktop (locked, elevation prompt): try again later
+            }
+            else if (++tries == 5)
+            {
+                PrintMessage(L"Windows does not take %dx%d\n", wanted.XResolution, wanted.YResolution);
+                done = wanted;
+            }
+            wait = tries > 1 ? 500 : 0; // look at once whether it took, or a newer size came
         }
     }
 }

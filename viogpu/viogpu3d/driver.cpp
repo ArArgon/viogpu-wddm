@@ -81,6 +81,17 @@ void InitializeDebugPrints(IN PDRIVER_OBJECT DriverObject, IN PUNICODE_STRING Re
 
 #pragma code_seg(push)
 #pragma code_seg("PAGE")
+#if DXGKDDI_INTERFACE_VERSION < DXGKDDI_INTERFACE_VERSION_WIN8
+// Entry points Windows 7 lists as required, for features this device does not have.
+static NTSTATUS APIENTRY Win7SetPalette(CONST HANDLE, CONST DXGKARG_SETPALETTE *) { return STATUS_SUCCESS; }
+static NTSTATUS APIENTRY Win7AcquireSwizzlingRange(CONST HANDLE, DXGKARG_ACQUIRESWIZZLINGRANGE *) { return STATUS_NOT_SUPPORTED; }
+static NTSTATUS APIENTRY Win7ReleaseSwizzlingRange(CONST HANDLE, CONST DXGKARG_RELEASESWIZZLINGRANGE *) { return STATUS_SUCCESS; }
+static NTSTATUS APIENTRY Win7StopCapture(CONST HANDLE, CONST DXGKARG_STOPCAPTURE *) { return STATUS_SUCCESS; }
+static NTSTATUS APIENTRY Win7RecommendVidPnTopology(CONST HANDLE, CONST DXGKARG_RECOMMENDVIDPNTOPOLOGY *CONST) { return STATUS_GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY; }
+static NTSTATUS Win7NotifyAcpiEvent(PVOID, DXGK_EVENT_TYPE, ULONG, PVOID, PULONG) { return STATUS_NOT_SUPPORTED; }
+static NTSTATUS Win7QueryInterface(PVOID, PQUERY_INTERFACE) { return STATUS_NOT_SUPPORTED; }
+static VOID Win7ControlEtwLogging(BOOLEAN, ULONG, UCHAR) {}
+#endif
 extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_STRING *pRegistryPath)
 {
     PAGED_CODE();
@@ -100,7 +111,7 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
 #if VIOGPU_WDDM2
     InitialData.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
 #else
-    InitialData.Version = DXGKDDI_INTERFACE_VERSION_WDDM1_3;
+    InitialData.Version = DXGKDDI_INTERFACE_VERSION;
 #endif
 
     InitialData.DxgkDdiAddDevice = VioGpu3DAddDevice;
@@ -148,10 +159,16 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiSetVidPnSourceAddress = VioGpu3DSetVidPnSourceAddress;
     InitialData.DxgkDdiRecommendMonitorModes = VioGpu3DRecommendMonitorModes;
     InitialData.DxgkDdiQueryVidPnHWCapability = VioGpu3DQueryVidPnHWCapability;
+#if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8
     InitialData.DxgkDdiSystemDisplayEnable = VioGpu3DSystemDisplayEnable;
+#endif
+#if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8
     InitialData.DxgkDdiSystemDisplayWrite = VioGpu3DSystemDisplayWrite;
+#endif
 
+#if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8
     InitialData.DxgkDdiStopDeviceAndReleasePostDisplayOwnership = VioGpu3DStopDeviceAndReleasePostDisplayOwnership;
+#endif
 
     InitialData.DxgkDdiCreateDevice = VioGpu3DCreateDevice;
     InitialData.DxgkDdiDestroyDevice = VioGpu3DDestroyDevice;
@@ -162,11 +179,19 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiCollectDbgInfo = VioGpu3DDdiCollectDbgInfo;
     InitialData.DxgkDdiQueryCurrentFence = VioGpu3DDdiQueryCurrentFence;
 
+#if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8
     InitialData.DxgkDdiQueryEngineStatus = VioGpu3DDdiQueryEngineStatus;
+#endif
+#if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8
     InitialData.DxgkDdiResetEngine = VioGpu3DDdiResetEngine;
+#endif
+#if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8
     InitialData.DxgkDdiCancelCommand = VioGpu3DDdiCancelCommand;
+#endif
 
+#if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8
     InitialData.DxgkDdiGetNodeMetadata = VioGpu3DDdiGetNodeMetadata;
+#endif
 
 #if VIOGPU_WDDM2
     /* WDDM 2.0: present so dxgkrnl has something to call.  See their
@@ -189,6 +214,16 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     InitialData.DxgkDdiControlInterrupt = VioGpu3DDdiControlInterrupt;
     InitialData.DxgkDdiGetScanLine = VioGpu3DDdiGetScanLine;
 
+#if DXGKDDI_INTERFACE_VERSION < DXGKDDI_INTERFACE_VERSION_WIN8
+    InitialData.DxgkDdiSetPalette = Win7SetPalette;
+    InitialData.DxgkDdiAcquireSwizzlingRange = Win7AcquireSwizzlingRange;
+    InitialData.DxgkDdiReleaseSwizzlingRange = Win7ReleaseSwizzlingRange;
+    InitialData.DxgkDdiStopCapture = Win7StopCapture;
+    InitialData.DxgkDdiRecommendVidPnTopology = Win7RecommendVidPnTopology;
+    InitialData.DxgkDdiNotifyAcpiEvent = Win7NotifyAcpiEvent;
+    InitialData.DxgkDdiQueryInterface = Win7QueryInterface;
+    InitialData.DxgkDdiControlEtwLogging = Win7ControlEtwLogging;
+#endif
     NTSTATUS Status = DxgkInitialize(pDriverObject, pRegistryPath, &InitialData);
 
     if (!NT_SUCCESS(Status))
@@ -236,7 +271,7 @@ VioGpu3DAddDevice(_In_ DEVICE_OBJECT *pPhysicalDeviceObject, _Outptr_ PVOID *ppD
     }
     *ppDeviceContext = NULL;
 
-    VioGpuAdapter *pAdapter = new (NonPagedPoolNx) VioGpuAdapter(pPhysicalDeviceObject);
+    VioGpuAdapter *pAdapter = new (NonPagedPool) VioGpuAdapter(pPhysicalDeviceObject);
     if (pAdapter == NULL)
     {
         DbgPrint(TRACE_LEVEL_ERROR, ("pAdapter failed to be allocated"));
@@ -612,6 +647,7 @@ VioGpu3DDdiGetNodeMetadata(_In_ CONST HANDLE hAdapter,
     if (NodeOrdinal >= VIOGPU_EXECUTION_NODE_COUNT)
         return STATUS_INVALID_PARAMETER;
 
+#if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8
     pGetNodeMetadata->EngineType = NodeOrdinal == VIOGPU_RENDER_NODE
         ? DXGK_ENGINE_TYPE_3D : DXGK_ENGINE_TYPE_OTHER;
     const WCHAR pagingName[] = L"VirtIO paging";
@@ -619,6 +655,7 @@ VioGpu3DDdiGetNodeMetadata(_In_ CONST HANDLE hAdapter,
     if (NodeOrdinal != VIOGPU_RENDER_NODE)
         RtlCopyMemory(pGetNodeMetadata->FriendlyName, pagingName, sizeof(pagingName));
     pGetNodeMetadata->Flags.Value = 0;
+#endif
 
     return STATUS_SUCCESS;
 };
@@ -977,7 +1014,7 @@ VioGpu3DCreateDevice(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_CREATEDEVICE *p
         return STATUS_UNSUCCESSFUL;
     }
 
-    pCreateDevice->hDevice = new (NonPagedPoolNx) VioGpuDevice(pAdapter);
+    pCreateDevice->hDevice = new (NonPagedPool) VioGpuDevice(pAdapter);
     if (!pCreateDevice->hDevice)
     {
         DbgPrint(TRACE_LEVEL_ERROR, ("<---> %s failed to allocate VioGpuDevice\n", __FUNCTION__));

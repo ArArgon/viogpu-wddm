@@ -42,7 +42,7 @@ ULONGLONG VioGpuShmemAllocator::AlignDown(ULONGLONG value, ULONGLONG alignment)
 
 VioGpuShmemAllocator::FreeBlock *VioGpuShmemAllocator::AllocateBlock()
 {
-    return (FreeBlock *)ExAllocatePoolUninitialized(NonPagedPoolNx, sizeof(FreeBlock), VIOGPUTAG);
+    return (FreeBlock *)ExAllocatePoolUninitialized(NonPagedPool, sizeof(FreeBlock), VIOGPUTAG);
 }
 
 void VioGpuShmemAllocator::FreeBlockNode(FreeBlock *block)

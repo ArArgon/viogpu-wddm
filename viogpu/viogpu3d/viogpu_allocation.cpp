@@ -32,6 +32,47 @@ static MEMORY_CACHING_TYPE VioGpuCacheTypeFromMapInfo(ULONG map_info)
     }
 }
 
+// Maps a range of the device's memory window into the current process.
+static NTSTATUS MapWindowToUser(PHYSICAL_ADDRESS pa, ULONG length, MEMORY_CACHING_TYPE cache, PVOID *va, PMDL *out)
+{
+    PMDL mdl = IoAllocateMdl(NULL, length, FALSE, FALSE, NULL);
+    if (!mdl)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    PPFN_NUMBER pfn = MmGetMdlPfnArray(mdl);
+    for (ULONG i = 0; i < length >> PAGE_SHIFT; i++)
+        pfn[i] = (PFN_NUMBER)(pa.QuadPart >> PAGE_SHIFT) + i;
+    mdl->MdlFlags |= MDL_PAGES_LOCKED | MDL_IO_SPACE;
+    PVOID p = NULL;
+    NTSTATUS status = STATUS_SUCCESS;
+    __try
+    {
+        p = MmMapLockedPagesSpecifyCache(mdl, UserMode, cache, NULL, FALSE, NormalPagePriority);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        status = GetExceptionCode();
+    }
+    if (!p)
+    {
+        IoFreeMdl(mdl);
+        return NT_SUCCESS(status) ? STATUS_INSUFFICIENT_RESOURCES : status;
+    }
+    *va = p;
+    *out = mdl;
+    return STATUS_SUCCESS;
+}
+
+static void UnmapWindowFromUser(PEPROCESS process, PVOID va, PMDL mdl)
+{
+    const bool other = process && process != PsGetCurrentProcess();
+    if (other)
+        KeAttachProcess(reinterpret_cast<PRKPROCESS>(process));
+    MmUnmapLockedPages(va, mdl);
+    if (other)
+        KeDetachProcess();
+    IoFreeMdl(mdl);
+}
+
 static void VioGpuGetTargetProcess(VioGpuDevice *device, PEPROCESS *out_process, HANDLE *out_pid)
 {
     if (device && device->GetOwnerProcess())
@@ -121,7 +162,7 @@ VioGpuAllocation::VioGpuAllocation(VioGpuAdapter *adapter, VIOGPU_CREATE_ALLOCAT
 
     if (!m_is_blob)
     {
-        m_adapter->ctrlQueue.CreateResource3D(m_Id, &m_options);
+        m_adapter->ctrlQueue.CreateResource(m_Id, m_options.format, m_options.width, m_options.height);
         m_resource_created = 1;
     }
 
@@ -194,7 +235,7 @@ NTSTATUS VioGpuAllocation::CreateBlobResource(UINT ctx_id,
 
     NTSTATUS status = STATUS_UNSUCCESSFUL;
 
-    PVIOGPU_COMPLETE_CTX ctx = new (NonPagedPoolNx) VIOGPU_COMPLETE_CTX();
+    PVIOGPU_COMPLETE_CTX ctx = new (NonPagedPool) VIOGPU_COMPLETE_CTX();
     if (!ctx) {
         m_blob_create_status = STATUS_INSUFFICIENT_RESOURCES;
         InterlockedExchange(&m_blob_create_state, 0);
@@ -288,6 +329,7 @@ VioGpuAllocation::~VioGpuAllocation(void)
 {
     DbgPrint(TRACE_LEVEL_INFORMATION, ("---> %s res_id=0x%x\n", __FUNCTION__, m_Id));
 
+    m_adapter->vidpn.ForgetSource(this);
     ASSERT(m_busy == 0);
     ExWaitForRundownProtectionRelease(&m_blob_create_rundown);
 
@@ -332,8 +374,7 @@ VioGpuAllocation::~VioGpuAllocation(void)
                       map->UserVa,
                       map->ProcessId,
                       map->Process));
-            m_adapter->GetDxgkInterface()->DxgkCbUnmapMemory(
-                m_adapter->GetDxgkInterface()->DeviceHandle, map->UserVa);
+            UnmapWindowFromUser(map->Process, map->UserVa, map->Mdl);
             map->UserVa = NULL;
         }
         if (map->Process)
@@ -426,7 +467,7 @@ void VioGpuAllocation::AttachBacking(MDL *pMDL, size_t pageCount, size_t pageOff
     {
         PVOID base_va =
             MmGetSystemAddressForMdlSafe(m_pMDL,
-                                         NormalPagePriority | MdlMappingNoExecute);
+                                         NormalPagePriority);
         if (base_va)
         {
             m_cpu_copy_va = (PUCHAR)base_va + (m_pageOffset * PAGE_SIZE);
@@ -441,7 +482,7 @@ void VioGpuAllocation::AttachBacking(MDL *pMDL, size_t pageCount, size_t pageOff
     }
     ExReleaseFastMutex(&m_cpu_copy_mutex);
 
-    GPU_MEM_ENTRY *ents = new (NonPagedPoolNx) GPU_MEM_ENTRY[pageCount];
+    GPU_MEM_ENTRY *ents = new (NonPagedPool) GPU_MEM_ENTRY[pageCount];
 
     for (UINT i = 0; i < pageCount; i++)
     {
@@ -669,6 +710,7 @@ void VioGpuAllocation::FlushToScreen(UINT scan_id,
     }
     else
     {
+        m_adapter->ctrlQueue.UploadSurface2D(m_Id, m_options.width, m_options.height);
         m_adapter->ctrlQueue.SetScanout(scan_id, m_Id, width, height, x, y);
     }
     m_adapter->ctrlQueue.ResFlush(m_Id, width, height, x, y);
@@ -803,6 +845,13 @@ NTSTATUS VioGpuAllocation::GetStandardAllocationDriverData(DXGKARG_GETSTANDARDAL
 
                 allocationExchange->ResourceOptions.flags |= VIRGL_RESOURCE_FLAG_MAP_COHERENT;
 
+                // GDI draws the desktop here with the processor, reading as well as writing
+                if (pStandardAllocation->pResourcePrivateDriverData)
+                {
+                    ((VIOGPU_CREATE_RESOURCE_EXCHANGE *)pStandardAllocation->pResourcePrivateDriverData)->magic =
+                        VIOGPU_RESOURCE_STAGING_SURFACE_MAGIC;
+                }
+
                 surfaceData->Pitch = surfaceData->Width * 4;
                 DbgPrint(TRACE_LEVEL_INFORMATION,
                          ("<--- %s shadow surface: width=%d, height=%d, format=%d\n",
@@ -893,7 +942,7 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
         localExchange.BlobMem = VIRTIO_GPU_BLOB_MEM_HOST3D;
     }
 
-    VioGpuAllocation *allocation = new (NonPagedPoolNx) VioGpuAllocation(adapter, &localExchange);
+    VioGpuAllocation *allocation = new (NonPagedPool) VioGpuAllocation(adapter, &localExchange);
     if (!allocation->IsValid())
     {
         delete allocation;
@@ -1234,7 +1283,6 @@ NTSTATUS VioGpuAllocation::EscapeResourceMapBlob(VIOGPU_RES_MAP_BLOB_REQ *resMap
     }
 
     ExAcquireFastMutex(&m_blob_map_mutex);
-    PDXGKRNL_INTERFACE dxgk = m_adapter->GetDxgkInterface();
     BlobUserMapping *map = FindBlobMappingLocked(target_pid, target_process);
     if (map)
     {
@@ -1304,15 +1352,9 @@ NTSTATUS VioGpuAllocation::EscapeResourceMapBlob(VIOGPU_RES_MAP_BLOB_REQ *resMap
               shmem_pa.QuadPart,
               shmem_len,
               m_blob_offset));
-    const BOOLEAN in_io_space = FALSE;
     user_va = NULL;
-    status = dxgk->DxgkCbMapMemory(dxgk->DeviceHandle,
-                                   map_pa,
-                                   (ULONG)map_len,
-                                   in_io_space,
-                                   TRUE,
-                                   cache_type,
-                                   &user_va);
+    PMDL mdl = NULL;
+    status = MapWindowToUser(map_pa, (ULONG)map_len, cache_type, &user_va, &mdl);
     bool mapping_valid = NT_SUCCESS(status) && user_va;
 
 #if DBG
@@ -1369,7 +1411,7 @@ NTSTATUS VioGpuAllocation::EscapeResourceMapBlob(VIOGPU_RES_MAP_BLOB_REQ *resMap
             attached = TRUE;
         }
 
-        dxgk->DxgkCbUnmapMemory(dxgk->DeviceHandle, user_va);
+        UnmapWindowFromUser(NULL, user_va, mdl);
 
         if (attached)
         {
@@ -1400,10 +1442,10 @@ NTSTATUS VioGpuAllocation::EscapeResourceMapBlob(VIOGPU_RES_MAP_BLOB_REQ *resMap
         return (!NT_SUCCESS(status)) ? status : STATUS_UNSUCCESSFUL;
     }
 
-    map = new (NonPagedPoolNx) BlobUserMapping();
+    map = new (NonPagedPool) BlobUserMapping();
     if (!map)
     {
-        dxgk->DxgkCbUnmapMemory(dxgk->DeviceHandle, user_va);
+        UnmapWindowFromUser(NULL, user_va, mdl);
 
         if (m_blob_map_user_refs == 0 && m_blob_mapped && !m_blob_kernel_va)
         {
@@ -1422,6 +1464,7 @@ NTSTATUS VioGpuAllocation::EscapeResourceMapBlob(VIOGPU_RES_MAP_BLOB_REQ *resMap
     }
     map->ProcessId = target_pid;
     map->UserVa = user_va;
+    map->Mdl = mdl;
     map->Size = requested_size;
     map->MapInfo = m_blob_map_info;
     map->RefCount = 1;
@@ -1490,8 +1533,7 @@ NTSTATUS VioGpuAllocation::EscapeResourceUnmapBlob(VIOGPU_RES_UNMAP_BLOB_REQ *re
         PVOID user_va = map->UserVa;
         RemoveEntryList(&map->ListEntry);
         DbgPrint(TRACE_LEVEL_VERBOSE, ("%s DxgkCbUnmapMemory res_id=0x%x user_va=%p\n", __FUNCTION__, m_Id, user_va));
-        m_adapter->GetDxgkInterface()->DxgkCbUnmapMemory(
-            m_adapter->GetDxgkInterface()->DeviceHandle, user_va);
+        UnmapWindowFromUser(map->Process, user_va, map->Mdl);
         if (map->Process)
         {
             ObDereferenceObject(map->Process);

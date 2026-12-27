@@ -350,7 +350,9 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
     VIOGPU_ASSERT(pNumberOfViews != NULL);
     VIOGPU_ASSERT(pNumberOfChildren != NULL);
     RtlCopyMemory(&m_DxgkInterface, pDxgkInterface, sizeof(m_DxgkInterface));
+#if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8
     m_AdapterLuid = pDxgkStartInfo->AdapterLuid;
+#endif
 
     Status = m_DxgkInterface.DxgkCbGetDeviceInformation(m_DxgkInterface.DeviceHandle, &m_DeviceInfo);
     if (!NT_SUCCESS(Status))
@@ -751,7 +753,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
 #if VIOGPU_WDDM2
                 pDriverCaps->WDDMVersion = DXGKDDI_WDDMv2;
 #else
-                pDriverCaps->WDDMVersion = DXGKDDI_WDDMv1_3;
+                pDriverCaps->WDDMVersion = DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8 ? DXGKDDI_WDDMv1_3 : DXGKDDI_WDDMv1;
 #endif
 
                 /*
@@ -785,7 +787,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                  * SupportMonoStretchBltModes) stay unset: they promise GDI
                  * hardware DDIs this driver does not implement.
                  */
-                pDriverCaps->PresentationCaps.DriverSupportsCddDwmInterop = 1;
+                pDriverCaps->PresentationCaps.DriverSupportsCddDwmInterop = 1; pDriverCaps->PresentationCaps.NoScreenToScreenBlt = 1; pDriverCaps->PresentationCaps.NoOverlapScreenBlt = 1;
 
                 /* Blt surface pitch alignment is (1 << AlignmentShift) bytes;
                  * the DDI requires >= 2, so zero was out of spec. */
@@ -801,23 +803,31 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                 pDriverCaps->MaxQueuedFlipOnVSync = 1;
 
                 /* FlipIndependent required on WDDM 1.3 */
+#if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8
                 pDriverCaps->FlipCaps.FlipIndependent = 1;
+#endif
 
                 pDriverCaps->MemoryManagementCaps.SectionBackedPrimary = TRUE;
 
+#if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8
                 pDriverCaps->SupportDirectFlip = 1;
+#endif
                 pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
+#if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8
                 pDriverCaps->SchedulingCaps.PreemptionAware = 1;
                 pDriverCaps->PreemptionCaps.GraphicsPreemptionGranularity =
                     D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
                 pDriverCaps->PreemptionCaps.ComputePreemptionGranularity =
                     D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
+#endif
 
                 pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes =
                     VIOGPU_EXECUTION_NODE_COUNT;
 
+#if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8
                 pDriverCaps->SupportSmoothRotation = FALSE;
                 pDriverCaps->SupportNonVGA = IsVgaDevice();
+#endif
 
                 // The hardware cursor. Monochrome and masked color shapes are converted to color, so that the
                 // default text I-beam (monochrome) is not left for Windows to draw. Offered also with HWCursor off,
@@ -833,6 +843,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                 DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s Driver caps return\n", __FUNCTION__));
                 return STATUS_SUCCESS;
             }
+#if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8
         case DXGKQAITYPE_QUERYSEGMENT3:
             {
                 if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_QUERYSEGMENTOUT3))
@@ -920,6 +931,92 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                 return STATUS_SUCCESS;
             }
 
+#else
+        case DXGKQAITYPE_QUERYSEGMENT:
+            {
+                if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_QUERYSEGMENTOUT))
+                {
+                    DbgPrint(TRACE_LEVEL_ERROR,
+                             ("pQueryAdapterInfo->OutputDataSize (0x%u) is smaller than sizeof(DXGK_QUERYSEGMENTOUT) "
+                              "(0x%u)\n",
+                              pQueryAdapterInfo->OutputDataSize,
+                              sizeof(DXGK_QUERYSEGMENTOUT)));
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+
+                DbgPrint(TRACE_LEVEL_ERROR, ("QUERY SEG\n"));
+                DXGK_QUERYSEGMENTOUT *pSegmentInfo = (DXGK_QUERYSEGMENTOUT *)pQueryAdapterInfo->pOutputData;
+                ULONGLONG shmem_len = m_VioDev.shmem_len;
+                CPciBar *shmem_bar = m_PciResources.GetPciBar(m_VioDev.shmem_bar);
+                const bool has_shmem = shmem_bar && shmem_len;
+                if (!pSegmentInfo[0].pSegmentDescriptor)
+                {
+                    pSegmentInfo->NbSegment = has_shmem ? 2 : 1;
+                }
+                else
+                {
+                    const UINT segment_count = has_shmem ? 2 : 1;
+                    DXGK_SEGMENTDESCRIPTOR *pSegmentDesc = pSegmentInfo->pSegmentDescriptor;
+                    memset(&pSegmentDesc[0], 0, sizeof(pSegmentDesc[0]) * segment_count);
+
+                    pSegmentInfo->PagingBufferPrivateDataSize = 0;
+
+                    /* keep paging buffers in segment 1 */
+                    pSegmentInfo->PagingBufferSegmentId = 1;
+                    pSegmentInfo->PagingBufferSize = 10 * PAGE_SIZE;
+
+                    /* Segment 1: framebuffer/aperture */
+                    ULONGLONG segment1_base = 0xC0000000;
+                    if (has_shmem)
+                    {
+                        ULONGLONG min_base = ALIGN_UP_BY(shmem_len, PAGE_SIZE);
+                        if (segment1_base < min_base)
+                        {
+                            segment1_base = min_base;
+                        }
+                    }
+                    pSegmentDesc[0].BaseAddress.QuadPart = segment1_base;
+                    pSegmentDesc[0].Flags.Aperture = TRUE;
+                    pSegmentDesc[0].Flags.CacheCoherent = TRUE;
+                    pSegmentDesc[0].Flags.CpuVisible = FALSE;
+                    pSegmentDesc[0].Size = 256 * 1024 * 4096;
+                    pSegmentDesc[0].CommitLimit = 256 * 1024 * 4096;
+
+                    if (has_shmem) 
+                    {
+                        //Segment 2: BAR-backed shared memory (CPU-visible)
+                        pSegmentDesc[1].BaseAddress.QuadPart = 0;
+
+                        pSegmentDesc[1].Flags.Aperture = TRUE;
+                        //pSegmentDesc[1].Flags.Aperture = FALSE;
+
+                        /* Declaring this segment coherent made no measurable
+                         * difference to the windowed blt-model present cost
+                         * (tried 2026-07-31); the CPU mapping attribute comes
+                         * from the per-allocation flags, not from here. */
+                        pSegmentDesc[1].Flags.CacheCoherent = FALSE;
+                        pSegmentDesc[1].Flags.CpuVisible = TRUE;
+
+                        PHYSICAL_ADDRESS shmem_pa = shmem_bar->GetPA();
+                        shmem_pa.QuadPart += m_VioDev.shmem_offset;
+                        pSegmentDesc[1].CpuTranslatedAddress = shmem_pa;
+                        pSegmentDesc[1].Size = (SIZE_T)shmem_len;
+                        pSegmentDesc[1].CommitLimit = (SIZE_T)shmem_len;
+                    }
+
+                    for (UINT i=0; i<segment_count; i++) 
+                    {
+                        DbgPrint(TRACE_LEVEL_VERBOSE, ("%s pSegmentDesc[%d].BaseAddress=%llx\n", __FUNCTION__, i, pSegmentDesc[i].BaseAddress.QuadPart));
+                        DbgPrint(TRACE_LEVEL_VERBOSE, ("%s pSegmentDesc[%d].CpuTranslatedAddress=%llx\n", __FUNCTION__, i, pSegmentDesc[i].CpuTranslatedAddress.QuadPart));
+                        DbgPrint(TRACE_LEVEL_VERBOSE, ("%s pSegmentDesc[%d].Size=%zx\n", __FUNCTION__, i, pSegmentDesc[i].Size));
+                    }
+                }
+                
+                DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s Requested segments\n", __FUNCTION__));
+                return STATUS_SUCCESS;
+            }
+
+#endif
 #if VIOGPU_WDDM2
         case DXGKQAITYPE_QUERYSEGMENT4:
             {
@@ -1153,6 +1250,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
             }
 
 #endif
+#if DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8
         case DXGKQAITYPE_HISTORYBUFFERPRECISION:
             {
                 /*
@@ -1179,6 +1277,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                           __FUNCTION__, VIOGPU_EXECUTION_NODE_COUNT));
                 return STATUS_SUCCESS;
             }
+#endif
 
 #if VIOGPU_WDDM2
         case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
@@ -1417,7 +1516,7 @@ BOOLEAN VioGpuAdapter::UploadCursor(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPoin
     {
         UINT resid = resourceIdr.GetId();
         ctrlQueue.CreateResource(resid, ColorFormat(D3DDDIFMT_A8R8G8B8), POINTER_SIZE, POINTER_SIZE);
-        VioGpuObj *obj = new (NonPagedPoolNx) VioGpuObj();
+        VioGpuObj *obj = new (NonPagedPool) VioGpuObj();
         if (!obj || !obj->Init(POINTER_SIZE * POINTER_SIZE * 4, &m_CursorSegment) || !vidpn.GpuObjectAttach(resid, obj))
         {
             DbgPrint(TRACE_LEVEL_ERROR, ("<--- %s cannot create the cursor resource\n", __FUNCTION__));
@@ -1994,7 +2093,7 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                         return STATUS_INVALID_PARAMETER;
                     }
 
-                    PUINT8 cmd_copy = new (NonPagedPoolNx) BYTE[req->CmdSize];
+                    PUINT8 cmd_copy = new (NonPagedPool) BYTE[req->CmdSize];
                     if (!cmd_copy)
                     {
                         return STATUS_INSUFFICIENT_RESOURCES;
@@ -2002,7 +2101,7 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                     RtlCopyMemory(cmd_copy, payload + sizeof(*req), req->CmdSize);
 
                     PVIOGPU_SUBMIT_ESCAPE_CTX submit_ctx =
-                        new (NonPagedPoolNx) VIOGPU_SUBMIT_ESCAPE_CTX();
+                        new (NonPagedPool) VIOGPU_SUBMIT_ESCAPE_CTX();
                     if (!submit_ctx)
                     {
                         delete[] cmd_copy;
@@ -3438,17 +3537,13 @@ BOOLEAN VioGpuAdapter::InterruptRoutine(_In_ ULONG MessageNumber)
         UNREFERENCED_PARAMETER(MessageNumber);
         UCHAR isrstat = virtio_read_isr_status(&m_VioDev);
 
-        switch (isrstat)
-        {
-            case 1:
-                intReason = (ISR_REASON_DISPLAY | ISR_REASON_CURSOR);
-                break;
-            case 3:
-                intReason = ISR_REASON_CHANGE;
-                break;
-            default:
-                serviced = FALSE;
-        }
+        // Two independent bits (virtio 1.2, 4.1.4.5). QEMU sets both for a configuration change; a host that sets
+        // only bit 1, as the specification says, had its display events dropped here.
+        if (isrstat & 1)
+            intReason |= ISR_REASON_DISPLAY | ISR_REASON_CURSOR;
+        if (isrstat & 2)
+            intReason |= ISR_REASON_CHANGE;
+        serviced = intReason != 0;
     }
 
     if (serviced)
