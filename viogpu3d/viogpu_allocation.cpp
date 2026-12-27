@@ -1352,7 +1352,10 @@ NTSTATUS VioGpuAllocation::DxgkCreateAllocation(VioGpuAdapter *adapter, DXGKARG_
         pCreateAllocation->hResource = resource->ToHandle();
     }
 
-    allocationInfo->Alignment = 0;
+    // Never 0: with no alignment the video memory manager puts every allocation
+    // in a new 32 MB block of its own instead of sharing blocks.  A 32-bit
+    // process pays for each block in full, out of the system commit limit.
+    allocationInfo->Alignment = PAGE_SIZE;
     allocationInfo->Size = (SIZE_T)resourceExchange->Size;
     allocationInfo->PitchAlignedSize = 0;
     allocationInfo->HintedBank.Value = 0;
