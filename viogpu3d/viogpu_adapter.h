@@ -71,6 +71,13 @@ struct CAPSET_INFO
 
 virtio_gpu_formats ColorFormat(UINT format);
 
+// Two nodes, though all work goes to node 0.  dxgmms2 (seen in 22621) adds a
+// software-only node for SynchronizationOnly contexts, and with ONE driver node
+// VidSchiSelectContext only ever picks node 0: the software node's packets pile
+// up unrun, and as soon as node 0 is blocked (queue full, preemption pending)
+// VidSchiScheduleCommandToRun retries for ever holding the scheduler's lock.
+#define VIOGPU_NODE_COUNT 2
+
 class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVioGpuPCI
 {
   public:

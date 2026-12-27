@@ -451,7 +451,7 @@ VioGpu3DDdiGetNodeMetadata(_In_ CONST HANDLE hAdapter,
 
     // WDDMv2 packs the physical adapter index into the high word.
     NodeOrdinal = DXGKNODEMETADATA_GETNODEORDINAL(NodeOrdinal);
-    if (NodeOrdinal >= 1)
+    if (NodeOrdinal >= VIOGPU_NODE_COUNT)
     {
         return STATUS_INVALID_PARAMETER;
     }

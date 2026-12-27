@@ -1056,7 +1056,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                 pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
                 pDriverCaps->SchedulingCaps.PreemptionAware = 1;
 
-                pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
+                pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = VIOGPU_NODE_COUNT;
 
                 pDriverCaps->SupportSmoothRotation = FALSE;
                 // The cap means "implements DxgkDdiStopDeviceAndReleasePost-
@@ -1189,8 +1189,12 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                 // 64-bit.
                 DXGKARG_HISTORYBUFFERPRECISION *pPrecision =
                     (DXGKARG_HISTORYBUFFERPRECISION *)pQueryAdapterInfo->pOutputData;
-                RtlZeroMemory(pPrecision, sizeof(*pPrecision));
-                pPrecision->PrecisionBits = 64;
+                // One entry per node: an entry left unwritten is leftover memory, and Windows
+                // rejects the adapter (code 43) when that is not a valid precision.
+                for (UINT n = 0; n < pQueryAdapterInfo->OutputDataSize / sizeof(*pPrecision); n++)
+                {
+                    pPrecision[n].PrecisionBits = 64;
+                }
 
                 DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s history buffer precision return\n", __FUNCTION__));
                 return STATUS_SUCCESS;
@@ -1238,7 +1242,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                 // DxgkDdiStartDevice".  Anything else (a driver pointer, or
                 // NULL) crashes dxgkrnl where it dereferences the handle
                 // during node-name setup and VidMm adapter initialization.
-                pCaps->NumExecutionNodes = 1;
+                pCaps->NumExecutionNodes = VIOGPU_NODE_COUNT;
                 pCaps->PagingNodeIndex = 0;
                 pCaps->DxgkPhysicalAdapterHandle = m_DxgkInterface.DeviceHandle;
                 pCaps->Flags.GpuMmuSupported = 1;
