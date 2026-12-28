@@ -227,14 +227,17 @@ class VioGpuCommander
     VioGpuCommand *DequeueSubmitted();
     void QueueSubmitted(VioGpuCommand *cmd);
 
-    // Preempt request: stop starting queued packets and report the highest
-    // fence id ever dequeued for execution (the preempt target).  Taken
-    // under the queue lock so a dequeue cannot slip between the two.
-    void PreemptHold(UINT *lastDequeued);
-    // Preempt ack: resume, discarding every queued packet with an id at or
-    // below dropThrough (dxgkrnl re-owns and resubmits those); 0 resumes
-    // without discarding.  Callable at DISPATCH (the completion DPC).
-    void PreemptRelease(UINT dropThrough);
+    // Preempt request: stop starting queued packets, advance the hold
+    // generation, and report the highest fence id ever dequeued for
+    // execution (the preempt target).  Taken under the queue lock so a
+    // dequeue cannot slip between the two.
+    void PreemptHold(UINT *lastDequeued, UINT *gen);
+    // Preempt ack: advance the drop watermark monotonically (and restamp any
+    // queued stamped packets <= dropThrough so resubmissions find them even
+    // before the worker thread wakes), and release the hold if gen is still
+    // the active generation; 0 resumes without changing the drop watermark.
+    // Callable at DISPATCH (the completion DPC).
+    void PreemptRelease(UINT gen, UINT dropThrough);
 
     // Build -> submit hand-off.  A build-phase DDI registers its command and
     // writes the returned cookie into the packet's private data; the submit
@@ -255,6 +258,7 @@ class VioGpuCommander
   private:
     static void ThreadWork(PVOID Context);
     void ThreadWorkRoutine(void);
+    VioGpuCommand *TakeFromStampList(ULONGLONG cookie, VioGpuDevice *pDevice);
 
     VioGpuAdapter *m_pAdapter;
 
@@ -274,9 +278,11 @@ class VioGpuCommander
     volatile LONG64 m_StampCounter;
     ULONGLONG m_StampSecret;
 
-    // Under m_Lock.
+    // Under m_Lock (lock order when nesting: m_Lock -> m_StampLock).
     BOOLEAN m_PreemptHold;
+    UINT m_PreemptGen;
     UINT m_LastDequeuedFenceId;
     BOOLEAN m_DropActive;
     UINT m_DropThroughFenceId;
+    volatile LONG m_PreemptReleaseSeq;
 };

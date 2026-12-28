@@ -841,9 +841,11 @@ VioGpuCommander::VioGpuCommander(VioGpuAdapter *pAdapter)
     m_StampCounter = 0;
     m_StampSecret = 0;
     m_PreemptHold = FALSE;
+    m_PreemptGen = 0;
     m_LastDequeuedFenceId = 0;
     m_DropActive = FALSE;
     m_DropThroughFenceId = 0;
+    m_PreemptReleaseSeq = 0;
 }
 
 NTSTATUS VioGpuCommander::Start()
@@ -1032,23 +1034,56 @@ PAGED_CODE_SEG_END
 /* Both entered at DISPATCH_LEVEL, so neither may be pageable:
  * PreemptHold from DxgkDdiPreemptCommand (documented DISPATCH_LEVEL),
  * PreemptRelease from ReportDmaCompleted inside the response DPC. */
-void VioGpuCommander::PreemptHold(UINT *lastDequeued)
+void VioGpuCommander::PreemptHold(UINT *lastDequeued, UINT *gen)
 {
     KIRQL oldIrql;
     LockQueue(&oldIrql);
+    if (++m_PreemptGen == 0)
+    {
+        m_PreemptGen = 1; // 0 is reserved for "never acked"
+    }
     m_PreemptHold = TRUE;
     *lastDequeued = m_LastDequeuedFenceId;
+    *gen = m_PreemptGen;
     UnlockQueue(oldIrql);
 }
 
-void VioGpuCommander::PreemptRelease(UINT dropThrough)
+void VioGpuCommander::PreemptRelease(UINT gen, UINT dropThrough)
 {
     KIRQL oldIrql;
     LockQueue(&oldIrql);
-    m_PreemptHold = FALSE;
-    // 0 is never a submission id: it means "resume, drop nothing".
-    m_DropActive = dropThrough != 0;
-    m_DropThroughFenceId = dropThrough;
+    // Advance the drop watermark monotonically so a delayed PreemptRelease
+    // from an earlier preemption cannot regress a newer one or clear its
+    // drop window.  Eagerly restamp queued stamped packets while holding
+    // m_Lock (lock order: m_Lock -> m_StampLock) so resubmission via Take()
+    // cannot beat the PASSIVE_LEVEL worker thread.
+    if (dropThrough != 0 && (!m_DropActive || (LONG)(dropThrough - m_DropThroughFenceId) > 0))
+    {
+        m_DropActive = TRUE;
+        m_DropThroughFenceId = dropThrough;
+    }
+    if (m_DropActive)
+    {
+        for (LIST_ENTRY *e = m_SubmittedQueue.Flink; e != &m_SubmittedQueue;)
+        {
+            VioGpuCommand *cmd = CONTAINING_RECORD(e, VioGpuCommand, list_entry);
+            e = e->Flink;
+            if ((LONG)(cmd->FenceId() - m_DropThroughFenceId) > 0)
+            {
+                break;
+            }
+            if (cmd->m_Cookie != 0)
+            {
+                RemoveEntryList(&cmd->list_entry);
+                Restamp(cmd);
+            }
+        }
+    }
+    if (gen == m_PreemptGen)
+    {
+        m_PreemptHold = FALSE;
+    }
+    InterlockedIncrement(&m_PreemptReleaseSeq);
     UnlockQueue(oldIrql);
     KeSetEvent(&m_QueueEvent, IO_NO_INCREMENT, FALSE);
 }
@@ -1275,13 +1310,9 @@ void VioGpuCommander::Unstamp(VioGpuCommand *cmd)
     KeReleaseSpinLock(&m_StampLock, oldIrql);
 }
 
-VioGpuCommand *VioGpuCommander::Take(ULONGLONG cookie, VioGpuDevice *pDevice)
+VioGpuCommand *VioGpuCommander::TakeFromStampList(ULONGLONG cookie, VioGpuDevice *pDevice)
 {
-    if (cookie == 0)
-    {
-        return NULL;
-    }
-    VioGpuCommand *found = NULL;
+    VioGpuCommand *res = NULL;
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_StampLock, &oldIrql);
     for (LIST_ENTRY *e = m_StampList.Flink; e != &m_StampList; e = e->Flink)
@@ -1295,11 +1326,76 @@ VioGpuCommand *VioGpuCommander::Take(ULONGLONG cookie, VioGpuDevice *pDevice)
         {
             RemoveEntryList(&cmd->m_StampEntry);
             cmd->m_Stamped = FALSE;
-            found = cmd;
+            res = cmd;
         }
         break;
     }
     KeReleaseSpinLock(&m_StampLock, oldIrql);
+    return res;
+}
+
+VioGpuCommand *VioGpuCommander::Take(ULONGLONG cookie, VioGpuDevice *pDevice)
+{
+    if (cookie == 0)
+    {
+        return NULL;
+    }
+
+    const LONG seq0 = InterlockedOr(&m_PreemptReleaseSeq, 0);
+    const BOOLEAN held0 = m_PreemptHold;
+    VioGpuCommand *found = TakeFromStampList(cookie, pDevice);
+    if (found != NULL)
+    {
+        return found;
+    }
+
+    // If a preemption was in flight before, during, or right after the stamp
+    // lookup, dxgkrnl may have resubmitted this stamped packet on another CPU
+    // before PreemptRelease moved it back onto m_StampList.  Take m_Lock
+    // (strict lock order: m_Lock -> m_StampLock) and check both queues.
+    const LONG seq1 = InterlockedOr(&m_PreemptReleaseSeq, 0);
+    if (held0 || m_PreemptHold || m_DropActive || seq1 != seq0)
+    {
+        KIRQL oldIrql;
+        LockQueue(&oldIrql);
+        BOOLEAN hasLimit = m_DropActive;
+        UINT dropLimit = m_DropThroughFenceId;
+        if (m_PreemptHold &&
+            (UINT)InterlockedOr(&m_pAdapter->m_PreemptAckedGen, 0) == m_PreemptGen)
+        {
+            const UINT ackedThrough = (UINT)m_pAdapter->m_PreemptAckedThrough;
+            if (!hasLimit || (LONG)(ackedThrough - dropLimit) > 0)
+            {
+                hasLimit = TRUE;
+                dropLimit = ackedThrough;
+            }
+        }
+        if (hasLimit)
+        {
+            for (LIST_ENTRY *e = m_SubmittedQueue.Flink; e != &m_SubmittedQueue; e = e->Flink)
+            {
+                VioGpuCommand *cmd = CONTAINING_RECORD(e, VioGpuCommand, list_entry);
+                if ((LONG)(cmd->FenceId() - dropLimit) > 0)
+                {
+                    break;
+                }
+                if (cmd->m_Cookie == cookie)
+                {
+                    if (cmd->m_pStampDevice == NULL || cmd->m_pStampDevice == pDevice)
+                    {
+                        RemoveEntryList(&cmd->list_entry);
+                        found = cmd;
+                    }
+                    break;
+                }
+            }
+        }
+        if (found == NULL)
+        {
+            found = TakeFromStampList(cookie, pDevice);
+        }
+        UnlockQueue(oldIrql);
+    }
     return found;
 }
 

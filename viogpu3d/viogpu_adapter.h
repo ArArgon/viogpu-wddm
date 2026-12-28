@@ -320,13 +320,6 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     volatile LONG m_LastCompletedFenceId;
     volatile LONG m_LastSubmittedFenceId;
 
-    // Fences dxgkrnl re-owned at a preempt ack or an engine reset: it
-    // resubmits (or aborts) those packets under NEWER ids, so a stray
-    // completion carrying an original id must NOT raise DMA_COMPLETED --
-    // reporting an id past the acknowledged watermark is an invalid fence
-    // report and bugchecks 0x119 arg1=1.
-    volatile LONG m_PreemptSkipThroughFenceId;
-
     // Pending preempt request (interrupt-lock domain).  The engine cannot
     // preempt a packet the commander has already started -- its body has
     // been handed to the host and will execute -- so a preempt is acked only
@@ -342,6 +335,13 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     UINT m_PreemptNode;
     UINT m_PreemptEngine;
     UINT m_PreemptTargetFenceId;
+    UINT m_PreemptGen;
+
+    // Published by PreemptAckLocked BEFORE DxgkCbNotifyInterrupt(DMA_PREEMPTED)
+    // so VioGpuCommander::Take can reclaim a stamped preempted packet even if
+    // dxgkrnl resubmits on another CPU before PreemptRelease runs.
+    volatile LONG m_PreemptAckedThrough;
+    volatile LONG m_PreemptAckedGen;
 
     // {advance m_LastCompletedFenceId + raise DMA_COMPLETED} and {read
     // watermark + set skip-window + raise DMA_PREEMPTED} must be mutually
